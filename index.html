@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Weekly Order Report Uploader</title>
+<meta name="claude:search" content="Upload a weekly operations order sheet in Excel and get a one-page report: reporting period, unique orders, completed, in-progress and delayed counts, key blockers and next actions. It checks for missing or conflicting values first and lists each flagged Order ID and source row. Also called an order status report generator.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1c2230;--mute:#5d6678;--line:#d9dde5;--acc:#1f5fbf;--ok:#17794a;--prog:#1f5fbf;--bad:#b3261e;--warn:#8a5a00;--warnbg:#fff4dc;--badbg:#fde8e6;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#14171d;--card:#1d222b;--ink:#e8ebf1;--mute:#9aa3b5;--line:#343b49;--acc:#6ea3ff;--ok:#4cc38a;--prog:#6ea3ff;--bad:#ff8a80;--warn:#f2c46b;--warnbg:#3a2f14;--badbg:#3d1f1c}}
+:root[data-theme="dark"]{--bg:#14171d;--card:#1d222b;--ink:#e8ebf1;--mute:#9aa3b5;--line:#343b49;--acc:#6ea3ff;--ok:#4cc38a;--prog:#6ea3ff;--bad:#ff8a80;--warn:#f2c46b;--warnbg:#3a2f14;--badbg:#3d1f1c}
+html{color-scheme:light dark;scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+.wrap{max-width:980px;margin:0 auto;padding:16px}
+h1{font-size:20px;margin:0}h2{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--mute);margin:16px 0 6px}
+.sub{color:var(--mute);font-size:12px}
+.drop{border:2px dashed var(--line);border-radius:10px;padding:16px;margin:12px 0;background:var(--card);text-align:center}
+.drop input{margin-top:6px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.kpi b{display:block;font-size:26px;line-height:1.1}.kpi span{font-size:12px;color:var(--mute)}
+.ok b{color:var(--ok)}.prog b{color:var(--prog)}.bad b{color:var(--bad)}
+.tw{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:12px}
+th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--mute);font-weight:600}
+.ids{font-size:11px;color:var(--mute);word-break:break-word}
+.flag-x{background:var(--badbg);color:var(--bad);padding:0 5px;border-radius:4px;font-size:11px}
+.flag-n{background:var(--warnbg);color:var(--warn);padding:0 5px;border-radius:4px;font-size:11px}
+.err{background:var(--badbg);color:var(--bad);padding:10px 12px;border-radius:8px}
+ol{margin:0;padding-left:18px;font-size:12px}li{margin-bottom:3px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media (max-width:720px){.kpis{grid-template-columns:repeat(2,1fr)}.two{grid-template-columns:1fr}}
+@page{size:A4;margin:9mm}
+@media print{:root{--bg:#fff}body{font-size:10px;background:#fff}.wrap{max-width:none;padding:0}.drop{display:none}.kpi b{font-size:20px}table{font-size:9px}.ids,ol{font-size:9px}h2{margin:8px 0 4px}.card,.kpi{break-inside:avoid}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Weekly Operations Order Report</h1>
+  <div class="sub" id="src">Upload your weekly order sheet (.xlsx) to generate the one-page report.</div>
+  <div class="drop"><label>Choose the Excel file<br><input type="file" id="f" accept=".xlsx,.xls,.xlsm,.csv"></label></div>
+  <div id="out"></div>
+</div>
+<script>
+/*LOGIC*/
+const MONTHS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const STATUSES=['Completed','In progress','Delayed','On hold','Not started'];
+const REQ=['report date','order id','status','planned quantity','completed quantity'];
+const norm=h=>String(h==null?'':h).toLowerCase().replace(/\s+/g,' ').trim();
+const blank=v=>v==null||String(v).trim()==='';
+const noneLike=v=>blank(v)||/^(none|n\/a|na|nil|-)$/i.test(String(v).trim());
+function toDate(v){
+  if(typeof v==='number'&&isFinite(v))return new Date(Math.round((Math.floor(v)-25569)*864e5));
+  if(typeof v==='string'){const m=v.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);if(m)return new Date(Date.UTC(+m[1],+m[2]-1,+m[3]));}
+  return null;
+}
+const fmt=d=>d.getUTCDate()+' '+MONTHS[d.getUTCMonth()]+' '+d.getUTCFullYear();
+function toNum(v){
+  if(typeof v==='number'&&isFinite(v))return v;
+  if(typeof v==='string'&&/^\d+(\.\d+)?$/.test(v.trim()))return Number(v);
+  return null;
+}
+function analyze(headers,rows){
+  const idx={};headers.forEach((h,i)=>{idx[norm(h)]=i});
+  const missingCols=REQ.filter(c=>!(c in idx));
+  if(missingCols.length)return{missingCols};
+  const g=(r,c)=>c in idx?r.v[idx[c]]:undefined;
+  const flags=[];const bad=new Set();
+  const add=(r,field,issue,exclude)=>{flags.push({row:r.n,id:blank(g(r,'order id'))?'(blank)':String(g(r,'order id')).trim(),field,issue,exclude});if(exclude)bad.add(r.n)};
+  const byId={};
+  rows.forEach(r=>{if(!blank(g(r,'order id'))){const k=String(g(r,'order id')).trim().toUpperCase();(byId[k]=byId[k]||[]).push(r.n)}});
+  rows.forEach(r=>{
+    const id=g(r,'order id'),st=g(r,'status'),pl=toNum(g(r,'planned quantity')),co=toNum(g(r,'completed quantity')),rd=toDate(g(r,'report date'));
+    if(blank(id))add(r,'Order ID','Missing',true);
+    else{const d=byId[String(id).trim().toUpperCase()];if(d.length>1)add(r,'Order ID','Duplicate Order ID, also in row(s) '+d.filter(n=>n!==r.n).join(', '),true)}
+    if(blank(g(r,'report date')))add(r,'Report date','Missing',true);else if(!rd)add(r,'Report date','Not a readable date: '+g(r,'report date'),true);
+    let stOk=null;
+    if(blank(st))add(r,'Status','Missing',true);
+    else{stOk=STATUSES.find(s=>s.toLowerCase()===String(st).trim().toLowerCase());if(!stOk)add(r,'Status','Unrecognised value: '+st,true)}
+    if(blank(g(r,'planned quantity')))add(r,'Planned quantity','Missing',true);else if(pl==null||pl<=0)add(r,'Planned quantity','Not a positive number: '+g(r,'planned quantity'),true);
+    if(blank(g(r,'completed quantity')))add(r,'Completed quantity','Missing',true);else if(co==null||co<0)add(r,'Completed quantity','Not a valid number: '+g(r,'completed quantity'),true);
+    if(pl>0&&co!=null&&co>=0){
+      if(co>pl)add(r,'Completed quantity','Completed ('+co+') exceeds planned ('+pl+')',true);
+      else if(stOk==='Completed'&&co<pl)add(r,'Status vs quantity','Status Completed but completed ('+co+') is below planned ('+pl+')',true);
+      else if(stOk==='Not started'&&co>0)add(r,'Status vs quantity','Status Not started but completed quantity is '+co,true);
+      else if(stOk==='In progress'&&co>=pl)add(r,'Status vs quantity','Status In progress but completed ('+co+') has reached planned ('+pl+')',true);
+    }
+    if(stOk==='Completed'&&!noneLike(g(r,'issue / blocker')))add(r,'Issue / blocker','Status Completed but a blocker is recorded: '+g(r,'issue / blocker'),true);
+    const ts=g(r,'timestamp');
+    if(typeof ts==='number'&&rd&&Math.floor(ts)!==Math.floor(Number(g(r,'report date'))))add(r,'Timestamp vs Report date','Submission date differs from Report date (counted; please confirm which is right)',false);
+  });
+  const inc=rows.filter(r=>!bad.has(r.n));
+  const st=r=>STATUSES.find(s=>s.toLowerCase()===String(g(r,'status')).trim().toLowerCase());
+  const cnt={};STATUSES.forEach(s=>cnt[s]=0);inc.forEach(r=>cnt[st(r)]++);
+  const dates=inc.map(r=>toDate(g(r,'report date'))).sort((a,b)=>a-b);
+  const period=dates.length?{from:dates[0],to:dates[dates.length-1],days:Math.round((dates[dates.length-1]-dates[0])/864e5)+1}:null;
+  const idOf=r=>String(g(r,'order id')).trim();
+  const bl={},ac={};
+  const noBlock=[],noAct=[],progBlock=[];
+  inc.forEach(r=>{
+    const s=st(r),b=g(r,'issue / blocker'),a=g(r,'next action');
+    if(!noneLike(b)){const k=String(b).trim();(bl[k]=bl[k]||[]).push({id:idOf(r),row:r.n,s});if(s==='In progress')progBlock.push(r)}
+    else if(s==='Delayed'||s==='On hold')noBlock.push(r);
+    if(s!=='Completed'){
+      if(noneLike(a))noAct.push(r);else{const k=String(a).trim();(ac[k]=ac[k]||[]).push({id:idOf(r),row:r.n,s})}
+    }
+  });
+  const q=[];
+  const ref=l=>l.map(r=>idOf(r)+' (row '+r.n+')').join(', ');
+  if(period&&period.days>7)q.push('The sheet is described as weekly, but Report dates run from '+fmt(period.from)+' to '+fmt(period.to)+' ('+period.days+' days). Which week should this report cover?');
+  const other=cnt['On hold']+cnt['Not started'];
+  if(other)q.push('On hold ('+cnt['On hold']+') and Not started ('+cnt['Not started']+') are not among completed, in-progress or delayed. They are shown separately and are not added to any of those counts. Should any be counted as in progress or delayed?');
+  q.push('The sheet has no due-date column, so Delayed follows the Status value only. Is that the intended definition?');
+  if(noBlock.length)q.push('Delayed or On hold with no blocker recorded, so the cause is unknown: '+ref(noBlock)+'.');
+  if(progBlock.length)q.push('In progress orders that also record a blocker: '+ref(progBlock)+'. Should these count as delayed?');
+  if(noAct.length)q.push('Open orders with no next action (blank or "None"): '+ref(noAct)+'.');
+  if(bad.size)q.push(bad.size+' row(s) were excluded from all totals (see Data checks). Please correct them in the source sheet and re-upload.');
+  return{total:rows.length,inc:inc.length,exc:bad.size,flags,cnt,period,bl,ac,q,unique:new Set(inc.map(idOf)).size};
+}
+/*END*/
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function render(a,meta){
+  const o=$('out');
+  if(a.missingCols){o.innerHTML='<div class="err">Cannot build the report. Required column(s) not found: <b>'+a.missingCols.map(esc).join(', ')+'</b>. No numbers were calculated.</div>';return}
+  const c=a.cnt,p=a.period;
+  let h='<h2>Reporting period</h2><div class="card"><b>'+(p?fmt(p.from)+' – '+fmt(p.to):'No valid dates')+'</b> <span class="sub">'+(p?'('+p.days+' days, earliest to latest Report date of included rows)':'')+'</span></div>';
+  h+='<h2>Summary</h2><div class="kpis"><div class="kpi"><b>'+a.unique+'</b><span>Total unique orders</span></div><div class="kpi ok"><b>'+c['Completed']+'</b><span>Completed</span></div><div class="kpi prog"><b>'+c['In progress']+'</b><span>In progress</span></div><div class="kpi bad"><b>'+c['Delayed']+'</b><span>Delayed</span></div></div>';
+  if(c['On hold']||c['Not started'])h+='<div class="sub" style="margin-top:6px">Also in the sheet, not counted above: On hold '+c['On hold']+' · Not started '+c['Not started']+'. Totals include them in unique orders only.</div>';
+  h+='<h2>Data checks</h2><div class="card"><div class="sub">Rows read: '+a.total+' · Included: '+a.inc+' · Excluded: '+a.exc+'. Excluded rows are not used in any total. Row numbers are Excel row numbers.</div>';
+  if(a.flags.length){h+='<div class="tw"><table><tr><th>Row</th><th>Order ID</th><th>Field</th><th>Issue</th><th></th></tr>'+a.flags.map(f=>'<tr><td>'+f.row+'</td><td>'+esc(f.id)+'</td><td>'+esc(f.field)+'</td><td>'+esc(f.issue)+'</td><td><span class="'+(f.exclude?'flag-x">Excluded':'flag-n">Review')+'</span></td></tr>').join('')+'</table></div>'}
+  else h+='<div style="margin-top:6px">No missing or conflicting values found by the checks (required fields, duplicate IDs, quantity limits, status vs quantity, readable dates).</div>';
+  h+='</div><div class="two"><div><h2>Key blockers</h2><div class="card tw">';
+  const bk=Object.entries(a.bl).sort((x,y)=>y[1].length-x[1].length);
+  h+=bk.length?'<table><tr><th>Blocker</th><th>Orders</th><th>Order IDs</th></tr>'+bk.map(([k,l])=>'<tr><td>'+esc(k)+'</td><td>'+l.length+'</td><td class="ids">'+l.map(x=>esc(x.id)).join(', ')+'</td></tr>').join('')+'</table>':'No blockers recorded in included rows.';
+  h+='</div></div><div><h2>Next actions (open orders)</h2><div class="card tw">';
+  const ak=Object.entries(a.ac).sort((x,y)=>y[1].length-x[1].length);
+  h+=ak.length?'<table><tr><th>Action</th><th>Orders</th><th>Order IDs</th></tr>'+ak.map(([k,l])=>'<tr><td>'+esc(k)+'</td><td>'+l.length+'</td><td class="ids">'+l.map(x=>esc(x.id)).join(', ')+'</td></tr>').join('')+'</table>':'No next actions recorded for open orders.';
+  h+='</div></div></div><h2>Open questions</h2><div class="card"><ol>'+a.q.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ol></div>';
+  o.innerHTML=h;
+  $('src').textContent='Source: '+meta;
+}
+$('f').addEventListener('change',e=>{
+  const file=e.target.files[0];if(!file)return;
+  const r=new FileReader();
+  r.onload=ev=>{
+    try{
+      const wb=XLSX.read(new Uint8Array(ev.target.result),{type:'array'});
+      let ws=null,name='';
+      for(const n of [wb.SheetNames.find(n=>norm(n)==='form responses'),...wb.SheetNames]){
+        if(!n)continue;const s=wb.Sheets[n];
+        const rows=XLSX.utils.sheet_to_json(s,{header:1,raw:true,defval:null,blankrows:true});
+        if(rows.slice(0,10).some(x=>x.some(c=>norm(c)==='order id'))){ws=s;name=n;break}
+      }
+      if(!ws){$('out').innerHTML='<div class="err">No sheet with an "Order ID" header was found. No numbers were calculated.</div>';return}
+      const start=XLSX.utils.decode_range(ws['!ref']).s.r;
+      const all=XLSX.utils.sheet_to_json(ws,{header:1,raw:true,defval:null,blankrows:true});
+      const hi=all.slice(0,10).findIndex(x=>x.some(c=>norm(c)==='order id'));
+      const rows=[];
+      for(let i=hi+1;i<all.length;i++){if(all[i].some(c=>!blank(c)))rows.push({n:start+i+1,v:all[i]})}
+      render(analyze(all[hi],rows),file.name+' · sheet "'+name+'"');
+    }catch(err){$('out').innerHTML='<div class="err">Could not read this file: '+esc(err.message)+'</div>'}
+  };
+  r.readAsArrayBuffer(file);
+});
+</script>
+</body>
+</html>
